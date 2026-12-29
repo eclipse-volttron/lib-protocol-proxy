@@ -154,10 +154,27 @@ class GeventProtocolProxyManager(ProtocolProxyManager, GeventIPCConnector, ABC):
     def handle_log(self, headers: ProtocolHeaders, raw_message: bytes):
         return super().handle_log(headers, raw_message)
 
+    @classmethod
+    def reset(cls, timeout: float = 5.0):
+        """Stop every gevent manager this process has created, with the proxies it launched, and forget them, so the
+        next ``get_manager()`` starts fresh. Managers are a process-wide cache keyed by proxy name; tests call this
+        between cases so one test's proxies cannot answer the next one's. A manager that fails to stop is still
+        forgotten, and the failure is logged."""
+        for name, manager in list(cls.managers.items()):
+            if not isinstance(manager, GeventProtocolProxyManager):
+                continue
+            try:
+                manager.stop(timeout=timeout)
+            except Exception as e:
+                _log.warning(f'Failed to stop the proxy manager for {name}: {e}')
+            cls.managers.pop(name, None)
+
     def stop(self, terminate_proxies: bool = True, timeout: float = 5.0):
         """Stop the manager and, by default, the proxies it launched: SIGTERM each process, SIGKILL after ``timeout``
-        (the same clean-up the manager host's exit performs), so a stopped manager leaves no orphans. A caller that
-        hands its processes over (for example to another manager) passes ``terminate_proxies=False``."""
+        (the same clean-up the manager host's exit performs), so a stopped manager leaves no orphans. Its peers and
+        peer-lost listeners are forgotten first: the exits are not reported as lost peers, so nothing relaunches a
+        proxy through the stopped manager. A caller that hands its processes over (for example to another manager)
+        passes ``terminate_proxies=False``."""
         if self._heartbeat is not None:
             self._heartbeat.kill(block=False)
             self._heartbeat = None
@@ -165,6 +182,10 @@ class GeventProtocolProxyManager(ProtocolProxyManager, GeventIPCConnector, ABC):
         if terminate_proxies:
             processes = [peer.process for peer in self.peers.values()
                          if getattr(peer, 'process', None) is not None and peer.process.poll() is None]
+            # A deliberate stop is not a lost peer: forget the peers and the peer-lost listeners first, so the process
+            # watchers do not report these exits and no listener relaunches a proxy through the stopped manager.
+            self.peers.clear()
+            self.peer_lost_callbacks = []
             joinall([spawn(self._cleanup_proxy_process, process, timeout) for process in processes], timeout=2 * timeout + 1)
 
     def _cleanup_proxy_process(self, process: Popen, timeout: float = 5.0):
